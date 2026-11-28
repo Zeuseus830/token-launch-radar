@@ -1,4 +1,4 @@
-// A token-radar-01 entry (Node 22, standard library only), model radar-2.
+// A token-radar-01 entry (Node 22, standard library only), model radar-3.
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores every
 // pre-token protocol with the model in lib/model.ts, writes the ranked board to /output/board.json, and
@@ -7,10 +7,12 @@
 //
 // The dashboard is a static page, no framework and no network: dashboard/index.html, dashboard/app.css
 // and dashboard/app.js read /output/data.js, which this program writes from the same board. The model
-// is radar-2: each category is priced by its own live-token peers' median market-cap / TVL ratio,
-// shrunk toward the global median, and every row's implied value is discounted by an empirical
-// launch likelihood built from the snapshot's own tokenisation rates. The board covers the whole
-// watchlist and adds the strongest early rows below its floor.
+// is radar-3: each category is priced by its own live-token peers' median market-cap / TVL ratio,
+// shrunk toward the global median by peer count AND by how widely those peers disagree (dispersion),
+// and every row carries two values — the launch value if a token launched at that pricing, and the
+// expected value the board ranks by, the launch value discounted by an empirical launch likelihood
+// built from the snapshot's own tokenisation rates — plus a confidence grade for the evidence behind
+// its price. The board covers the whole watchlist and adds the strongest early rows below its floor.
 //
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json

@@ -1,20 +1,31 @@
-// The token radar's model, version radar-2: one snapshot of the protocol universe in, one ranked
+// The token radar's model, version radar-3: one snapshot of the protocol universe in, one ranked
 // board out. Where the house baseline (radar-1) priced every protocol at one global multiple of TVL,
-// radar-2 lets the snapshot price itself:
+// radar-2 let the snapshot price itself, and radar-3 keeps that arithmetic and makes it honest
+// about its own uncertainty:
 //
 //   multiple   = the category's own live-token median market-cap / TVL ratio, winsorised and shrunk
-//                toward the global live median by the number of live peers behind it
+//                toward the global live median — shrunk by the number of live peers behind it AND
+//                by how widely those peers disagree (dispersion: the interquartile range of their
+//                ratios over their median), so a category whose three peers trade at 0.1x, 0.5x
+//                and 4x is trusted less than one whose thirty peers cluster near their median
 //   likelihood = P(the protocol launches a token), a product of stated factors in (0, 1]:
 //                the category's tokenisation rate, an age-band multiplier and a chain-breadth
 //                multiplier, each one an empirical rate read off the snapshot, shrunk and clamped
 //   growth     = damped momentum: clamp(change_7d, -60, 120), then g / (1 + |g| / 50), so a
 //                +4,000% week counts for more than +20% but never forty times more
 //   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age_days unknown: 365)
-//   implied    = max(1, round(tvl_usd x multiple x growthMult x maturity x likelihood))
+//   launch value = max(1, round(tvl_usd x multiple x growthMult x maturity)): what the token would
+//                be worth if it launched at the category's pricing, before any launch discount
+//   implied    = max(1, round(launch value x likelihood)): the expected value the board ranks by
 //
-// Every calibration figure (medians, rates, band tables) is computed from the snapshot's own rows at
-// run time; the only hand-set numbers are the constants below, and the dashboard states them all. No
-// protocol name is ever special-cased: the same function scores every row.
+// Every row also carries a confidence grade: how much evidence stands behind its multiple (the
+// count of priced peers in its category, discounted when the protocol's age is unrecorded). A
+// $200M row priced off one peer and a $200M row priced off forty are different claims, and the
+// board now says so instead of printing both in the same type.
+//
+// Every calibration figure (medians, spreads, rates, band tables) is computed from the snapshot's
+// own rows at run time; the only hand-set numbers are the constants below, and the dashboard
+// states them all. No protocol name is ever special-cased: the same function scores every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -90,7 +101,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many early rows below the watchlist floor the board carries, by implied value. */
 export const EARLY_ROWS = 140;
@@ -138,6 +149,10 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  /** The launch value before the likelihood discount: what the token would be worth if it launched. */
+  value_if_launches_usd: number;
+  /** This row's rank among the board rows of its own category, by implied value. */
+  category_rank: number;
   model: {
     category_multiple: number;
     category_peers: number;
@@ -149,6 +164,9 @@ export interface BoardRow {
     likelihood_age_multiplier: number;
     likelihood_chain_multiplier: number;
     age_days: number | null;
+    /** How much evidence stands behind this row's multiple: priced peers, discounted for unknown age. */
+    confidence: number;
+    confidence_grade: 'High' | 'Medium' | 'Low';
   };
   farm_steps: string[];
 }
@@ -166,6 +184,11 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  value_if_launches_usd: number;
+  /** This row's rank among the board rows of its own category, by implied value. */
+  category_rank: number;
+  confidence: number;
+  confidence_grade: 'High' | 'Medium' | 'Low';
   watchlist: boolean;
   category_multiple: number;
   category_peers: number;
@@ -196,6 +219,10 @@ export interface CategoryStat {
   live: number;
   ratio_peers: number;
   median_ratio: number | null;
+  /** The interquartile range of the category's winsorised live ratios: how widely its peers disagree. */
+  ratio_iqr: number | null;
+  /** ratio_iqr over the median: the dispersion that deepens the multiple's shrinkage in radar-3. */
+  dispersion: number | null;
   multiple: number;
   token_rate: number;
 }
@@ -268,6 +295,19 @@ function median(values: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+/** The interquartile range of a list: the spread of its middle half, 0 for a single value. */
+function iqr(values: number[]): number {
+  if (values.length < 2) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const q = (f: number): number => {
+    const at = (sorted.length - 1) * f;
+    const lo = Math.floor(at);
+    const hi = Math.ceil(at);
+    return lo === hi ? sorted[lo]! : sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (at - lo);
+  };
+  return q(0.75) - q(0.25);
+}
+
 /** A live protocol's mcap/TVL ratio, winsorised; null when it has no market cap or no TVL to price. */
 function liveRatio(p: SnapshotProtocol, model: ModelConstants): number | null {
   if (isPreToken(p) || p.mcap_usd === null || p.tvl_usd <= 0) return null;
@@ -326,7 +366,12 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
     const ratios = list.map((p) => liveRatio(p, model)).filter((r): r is number => r !== null);
     const live = list.filter((p) => !isPreToken(p)).length;
     const med = ratios.length === 0 ? null : median(ratios);
-    const w = ratios.length / (ratios.length + model.multiple_shrink);
+    const spread = ratios.length === 0 ? null : iqr(ratios);
+    const dispersion = med === null || med <= 0 || spread === null ? null : spread / med;
+    // radar-3's change: the shrinkage weight is the peer-count weight radar-2 used, divided by
+    // (1 + dispersion). Peers that agree keep their weight; peers scattered across an order of
+    // magnitude pull the multiple back toward the global median, however many of them there are.
+    const w = (ratios.length / (ratios.length + model.multiple_shrink)) / (1 + (dispersion ?? 0));
     const multiple = round6(med === null ? globalMedian : w * med + (1 - w) * globalMedian);
     const tokenRate = (live + model.rate_shrink * globalRate) / (list.length + model.rate_shrink);
     const stat: CategoryStat = {
@@ -335,6 +380,8 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
       live,
       ratio_peers: ratios.length,
       median_ratio: med === null ? null : round4(med),
+      ratio_iqr: spread === null ? null : round4(spread),
+      dispersion: dispersion === null ? null : round4(dispersion),
       multiple: round4(multiple),
       token_rate: round4(tokenRate),
     };
@@ -393,6 +440,7 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
 /** Every factor one protocol gets, and the implied value they make. */
 export interface Scored {
   implied: number;
+  valueIfLaunches: number;
   categoryMultiple: number;
   categoryPeers: number;
   growthPct: number;
@@ -403,6 +451,19 @@ export interface Scored {
   likelihoodAgeMult: number;
   likelihoodChainMult: number;
   age: number | null;
+  confidence: number;
+  confidenceGrade: 'High' | 'Medium' | 'Low';
+}
+
+/**
+ * How much evidence stands behind a row's price: the share-of-peers curve n / (n + 6), discounted
+ * when the protocol's own age is unrecorded (its maturity and age-band factors are then assumed,
+ * not read). A grade, not a factor: it never moves the implied value, it labels it.
+ */
+export function confidenceOf(categoryPeers: number, age: number | null): { confidence: number; grade: 'High' | 'Medium' | 'Low' } {
+  const confidence = round4((categoryPeers / (categoryPeers + 6)) * (age === null ? 0.85 : 1));
+  const grade = confidence >= 0.55 ? 'High' : confidence >= 0.3 ? 'Medium' : 'Low';
+  return { confidence, grade };
 }
 
 /** Score one protocol against the calibration: the same arithmetic for every row of the board. */
@@ -424,9 +485,12 @@ export function scoreProtocol(p: SnapshotProtocol, asOf: string, cal: Calibratio
   const chainMult = cal.chain_multipliers[chainBand(p.chains.length)]!;
   const likelihood = round6(clamp(categoryRate * ageMult * chainMult, model.likelihood_min, model.likelihood_max));
 
-  const implied = Math.max(1, Math.round(p.tvl_usd * categoryMultiple * growthMult * maturityMult * likelihood));
+  const valueIfLaunches = Math.max(1, Math.round(p.tvl_usd * categoryMultiple * growthMult * maturityMult));
+  const implied = Math.max(1, Math.round(valueIfLaunches * likelihood));
+  const { confidence, grade } = confidenceOf(categoryPeers, age);
   return {
     implied,
+    valueIfLaunches,
     categoryMultiple,
     categoryPeers,
     growthPct,
@@ -437,6 +501,8 @@ export function scoreProtocol(p: SnapshotProtocol, asOf: string, cal: Calibratio
     likelihoodAgeMult: ageMult,
     likelihoodChainMult: chainMult,
     age,
+    confidence,
+    confidenceGrade: grade,
   };
 }
 
@@ -467,6 +533,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
 
   const scored = [...chosen.values()].map((p) => ({ p, s: scoreProtocol(p, snapshot.as_of, cal, model) }));
   scored.sort((a, b) => b.s.implied - a.s.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  // Each row's rank inside its own category, counted in board order: rank 3 overall can be the
+  // strongest lending protocol on the board, and the detail view says which.
+  const categorySeen = new Map<string, number>();
+  const categoryRankOf = scored.map(({ p }) => {
+    const key = p.category ?? '';
+    const n = (categorySeen.get(key) ?? 0) + 1;
+    categorySeen.set(key, n);
+    return n;
+  });
   return scored.map(({ p, s }, i) => ({
     rank: i + 1,
     slug: p.slug,
@@ -482,6 +557,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     token_status: 'pre-token',
     age_days: s.age,
     implied_value_usd: s.implied,
+    value_if_launches_usd: s.valueIfLaunches,
+    category_rank: categoryRankOf[i]!,
     model: {
       category_multiple: s.categoryMultiple,
       category_peers: s.categoryPeers,
@@ -493,6 +570,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       likelihood_age_multiplier: round4(s.likelihoodAgeMult),
       likelihood_chain_multiplier: round4(s.likelihoodChainMult),
       age_days: s.age,
+      confidence: s.confidence,
+      confidence_grade: s.confidenceGrade,
     },
     farm_steps: farmSteps(p, s.age).map(stepText),
   }));
@@ -560,15 +639,33 @@ function weeklyFor(p: SnapshotProtocol): string {
   return 'make one qualifying action, such as a deposit, a swap or a vote';
 }
 
+/** The category's characteristic way a farm goes wrong, in one sentence a farmer can act on. */
+function watchOutFor(p: SnapshotProtocol): string {
+  const c = (p.category ?? '').toLowerCase();
+  const name = p.name;
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `Watch the borrow side: keep the health factor of any ${name} borrow well above its liquidation line, and never let a borrowed position ride through a volatile week unchecked.`;
+  if (c.includes('dex')) return `Watch impermanent loss: a one-sided price move can leave a ${name} liquidity position worth less than simply holding, so rebalance or withdraw when the pair drifts far.`;
+  if (c.includes('bridge')) return `Watch the bridge itself: move a small test amount through ${name} first and confirm it arrives before sending the full position across.`;
+  if (c.includes('perpetual') || c.includes('derivative') || c.includes('options')) return `Watch liquidation: keep the ${name} margin position small and hedged, and add margin before the mark price moves, not after.`;
+  if (c.includes('staking') || c.includes('restak')) return `Watch the exit queue: staking through ${name} can lock the position behind an unbonding period, and restaked positions add slashing risk on top.`;
+  if (c.includes('curator') || c.includes('allocator') || c.includes('yield')) return `Watch the vault, not just the yield: a ${name} vault's strategy and risk limits can change, so re-read the curator's latest report before adding more.`;
+  if (c.includes('stable')) return `Watch the peg: hold only what you can exit if the stable asset trades away from its target, and check the peg before every top-up.`;
+  if (c.includes('prediction')) return `Watch the resolution rules: a ${name} market settles on its stated source and date, and a position in a disputed market can be locked until it resolves.`;
+  return `Watch the contract risk: start with a small test deposit into ${name}, confirm you can withdraw it, and only then size the real position.`;
+}
+
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
+ * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is derived
+ * from the protocol's own record (category, chains, TVL, age), never from a hand-written list of
+ * names: the second chain is named, not gestured at, and the last step is the way this category's
+ * farms characteristically go wrong.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  const breadth = p.chains.length > 1 ? ` It runs on ${p.chains.length} chains; repeat the weekly action on a second chain when gas is cheap.` : '';
+  const second = p.chains.length > 1 ? p.chains[1]! : null;
+  const breadth = second !== null ? ` It runs on ${p.chains.length} chains; in week two, repeat the same action on ${second} so the wallet is active on both.` : '';
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
@@ -599,6 +696,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
       cost: 'nothing but the log',
       time: '5 minutes',
+    },
+    {
+      text: watchOutFor(p),
+      cost: 'one check a week',
+      time: '5 minutes a week',
     },
   ];
 }
@@ -634,6 +736,10 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    value_if_launches_usd: row.value_if_launches_usd,
+    category_rank: row.category_rank,
+    confidence: row.model.confidence,
+    confidence_grade: row.model.confidence_grade,
     watchlist: watchlist.has(row.slug),
     category_multiple: row.model.category_multiple,
     category_peers: row.model.category_peers,
