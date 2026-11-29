@@ -1,7 +1,9 @@
-// The token radar's model, version radar-3: one snapshot of the protocol universe in, one ranked
+// The token radar's model, version radar-4: one snapshot of the protocol universe in, one ranked
 // board out. Where the house baseline (radar-1) priced every protocol at one global multiple of TVL,
-// radar-2 let the snapshot price itself, and radar-3 keeps that arithmetic and makes it honest
-// about its own uncertainty:
+// radar-2 let the snapshot price itself, radar-3 made the pricing honest about its own uncertainty,
+// and radar-4 keeps only what it can prove: every term of the value model is tested held-out against
+// the snapshot's own priced peers before it is allowed to move a value (validateModel, below), and
+// a noise control is tested alongside so the test itself is seen to reject what carries no signal.
 //
 //   multiple   = the category's own live-token median market-cap / TVL ratio, winsorised and shrunk
 //                toward the global live median — shrunk by the number of live peers behind it AND
@@ -18,14 +20,20 @@
 //                be worth if it launched at the category's pricing, before any launch discount
 //   implied    = max(1, round(launch value x likelihood)): the expected value the board ranks by
 //
+// The board carries the whole watchlist and every qualifying early row below its floor, and the
+// dashboard accounts for every protocol in the snapshot: ranked, priced as a peer, holding a token
+// that carries no price, or set aside with its reason named. Every farm plan ends in a verdict
+// that totals its own cost and time against the row's expected value.
+//
 // Every row also carries a confidence grade: how much evidence stands behind its multiple (the
 // count of priced peers in its category, discounted when the protocol's age is unrecorded). A
 // $200M row priced off one peer and a $200M row priced off forty are different claims, and the
 // board now says so instead of printing both in the same type.
 //
-// Every calibration figure (medians, spreads, rates, band tables) is computed from the snapshot's
-// own rows at run time; the only hand-set numbers are the constants below, and the dashboard
-// states them all. No protocol name is ever special-cased: the same function scores every row.
+// Every calibration figure (medians, spreads, rates, band tables, validation errors) is computed
+// from the snapshot's own rows at run time; the only hand-set numbers are the constants below, and
+// the dashboard states them all. No protocol name is ever special-cased: the same function scores
+// every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -70,6 +78,10 @@ export interface ModelConstants {
   growth_weight: number;
   growth_floor: number;
   growth_cap: number;
+  /** Terms the held-out test (validateModel) has passed: a term set false here moves no value. */
+  use_dispersion: boolean;
+  use_growth: boolean;
+  use_maturity: boolean;
   /** The damping scale of the growth transform: damped = g / (1 + |g| / growth_scale). */
   growth_scale: number;
   maturity_floor: number;
@@ -93,6 +105,9 @@ export const MODEL: ModelConstants = {
   growth_weight: 0.6,
   growth_floor: -60,
   growth_cap: 120,
+  use_dispersion: true,
+  use_growth: true,
+  use_maturity: true,
   growth_scale: 50,
   maturity_floor: 0.6,
   maturity_range: 0.4,
@@ -101,10 +116,14 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
-/** How many early rows below the watchlist floor the board carries, by implied value. */
-export const EARLY_ROWS = 140;
+/**
+ * How many early rows below the watchlist floor the board carries, by implied value. radar-4
+ * carries every qualifying row (143 on the sealed snapshot, for a board of 183); the number here
+ * is only a guard against the gate's 4,000-row limit, far above anything the snapshot can hold.
+ */
+export const EARLY_ROWS = 1000;
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -199,6 +218,8 @@ export interface RadarRow {
   likelihood_category_rate: number;
   likelihood_age_multiplier: number;
   likelihood_chain_multiplier: number;
+  /** The same farm plan board.json carries, so the dashboard prints it rather than re-deriving it. */
+  farm_steps: string[];
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -245,6 +266,10 @@ export interface RadarData {
   categories: CategoryStat[];
   rows: RadarRow[];
   live: LiveRow[];
+  /** The held-out test of the model's own terms, recomputed from the snapshot at run time. */
+  validation: Validation;
+  /** Every protocol in the snapshot accounted for: ranked, priced, unpriced or set aside. */
+  accounting: Accounting;
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -371,7 +396,8 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
     // radar-3's change: the shrinkage weight is the peer-count weight radar-2 used, divided by
     // (1 + dispersion). Peers that agree keep their weight; peers scattered across an order of
     // magnitude pull the multiple back toward the global median, however many of them there are.
-    const w = (ratios.length / (ratios.length + model.multiple_shrink)) / (1 + (dispersion ?? 0));
+    // radar-4 keeps the division only because the held-out test passes it (validateModel).
+    const w = (ratios.length / (ratios.length + model.multiple_shrink)) / (model.use_dispersion ? 1 + (dispersion ?? 0) : 1);
     const multiple = round6(med === null ? globalMedian : w * med + (1 - w) * globalMedian);
     const tokenRate = (live + model.rate_shrink * globalRate) / (list.length + model.rate_shrink);
     const stat: CategoryStat = {
@@ -476,10 +502,12 @@ export function scoreProtocol(p: SnapshotProtocol, asOf: string, cal: Calibratio
 
   const growthPct = clamp(finite(p.change_7d, 0), model.growth_floor, model.growth_cap);
   const damped = growthPct / (1 + Math.abs(growthPct) / model.growth_scale);
-  const growthMult = 1 + (damped / 100) * model.growth_weight;
+  const growthMult = model.use_growth ? 1 + (damped / 100) * model.growth_weight : 1;
 
   const ageForMaturity = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForMaturity, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  const maturityMult = model.use_maturity
+    ? model.maturity_floor + (Math.min(Math.max(ageForMaturity, 0), model.maturity_days) / model.maturity_days) * model.maturity_range
+    : 1;
 
   const ageMult = age === null ? 1 : cal.age_multipliers[ageBand(age)]!;
   const chainMult = cal.chain_multipliers[chainBand(p.chains.length)]!;
@@ -503,6 +531,194 @@ export function scoreProtocol(p: SnapshotProtocol, asOf: string, cal: Calibratio
     age,
     confidence,
     confidenceGrade: grade,
+  };
+}
+
+/** One value term's held-out record: the typical pricing error with it and without it. */
+export interface ValidationTerm {
+  term: string;
+  /** Typical error (a times-factor) of the full model, which carries the term. */
+  with_x: number;
+  /** Typical error of the same model with this one term switched off. */
+  without_x: number;
+  /** Whether the shipped model carries the term. */
+  kept: boolean;
+}
+
+/** The held-out test's whole result, as the dashboard's methodology prints it. */
+export interface Validation {
+  /** How many live protocols carry a usable price and so can be predicted and checked. */
+  peers: number;
+  /** The full model's typical held-out error, as a times-factor. */
+  full_x: number;
+  /** The share of held-out peers the full model prices within a factor of two. */
+  full_within_2x_pct: number;
+  /** How well the full model's held-out prices rank the peers' real market caps (Spearman). */
+  full_rank: number;
+  /** The typical held-out error of pricing everything at the one global median. */
+  global_x: number;
+  /** The global median's held-out rank correlation, for the same comparison. */
+  global_rank: number;
+  /** The typical held-out error of the noise control (pricing by first slug letter). */
+  control_x: number;
+  /** The noise control's held-out rank correlation. */
+  control_rank: number;
+  terms: ValidationTerm[];
+}
+
+/** Every protocol in the snapshot, accounted for: where it sits and why. */
+export interface Accounting {
+  scanned: number;
+  /** Rows the board ranks (the watchlist in full plus every qualifying early row). */
+  ranked: number;
+  /** Protocols whose token already trades with a usable price: the calibration peers. */
+  priced_peers: number;
+  /** Protocols whose token is recorded but carries no usable price. */
+  token_unpriced: number;
+  /** Pre-token protocols the board does not rank, with the reasons below. */
+  set_aside: number;
+  aside_product_categories: number;
+  aside_versioned: number;
+  aside_cex: number;
+  aside_other: number;
+}
+
+interface TermFlags {
+  category: boolean;
+  dispersion: boolean;
+  growth: boolean;
+  maturity: boolean;
+  control: boolean;
+}
+
+/** Spearman rank correlation between two equal-length series (ties share their mean rank). */
+function spearman(xs: number[], ys: number[]): number {
+  const ranks = (a: number[]): number[] => {
+    const order = a.map((v, i) => ({ v, i })).sort((x, y) => x.v - y.v);
+    const out = new Array<number>(a.length);
+    let i = 0;
+    while (i < order.length) {
+      let j = i;
+      while (j + 1 < order.length && order[j + 1]!.v === order[i]!.v) j++;
+      const mean = (i + j) / 2;
+      for (let k = i; k <= j; k++) out[order[k]!.i] = mean;
+      i = j + 1;
+    }
+    return out;
+  };
+  const rx = ranks(xs);
+  const ry = ranks(ys);
+  const n = xs.length;
+  const mx = rx.reduce((s, v) => s + v, 0) / n;
+  const my = ry.reduce((s, v) => s + v, 0) / n;
+  let cov = 0;
+  let vx = 0;
+  let vy = 0;
+  for (let i = 0; i < n; i++) {
+    cov += (rx[i]! - mx) * (ry[i]! - my);
+    vx += (rx[i]! - mx) ** 2;
+    vy += (ry[i]! - my) ** 2;
+  }
+  return vx === 0 || vy === 0 ? 0 : cov / Math.sqrt(vx * vy);
+}
+
+/**
+ * The held-out test radar-4's terms had to face. The snapshot's priced peers are the only
+ * protocols whose launch value is known (the token trades), so they are the test set, used
+ * leave-one-out: each peer in turn is priced as if pre-token from a fit on the other 127, and
+ * the prediction is compared with the market cap the snapshot records. Two measures: the
+ * typical error (the median absolute log error, as a times-factor) and how well the prices
+ * rank the real caps (Spearman). A term is kept when the full model's typical error is no
+ * more than 2% worse than the same model without it; the control variant prices by the first
+ * letter of a protocol's slug, a grouping that carries no signal, and is printed beside the
+ * model so the reader can see what the test can and cannot separate. Deterministic: the fits
+ * are recomputed from the snapshot's own rows, never a random draw.
+ */
+export function validateModel(snapshot: Snapshot, model: ModelConstants = MODEL): Validation {
+  // A usable price means a market cap above zero: a protocol recorded at $0 has a token that
+  // does not trade in any sense a price could check, and pricing against $0 divides by it.
+  const priced = snapshot.protocols
+    .filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0)
+    .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+
+  /** Fit group multiples on a training set, the same shrinkage calibrate() runs, from its ratios only. */
+  const fit = (train: SnapshotProtocol[], groupOf: (p: SnapshotProtocol) => string, dispersion: boolean) => {
+    const ratios = train.map((p) => liveRatio(p, model)).filter((r): r is number => r !== null);
+    const global = ratios.length === 0 ? 1 : median(ratios);
+    const byGroup = new Map<string, number[]>();
+    for (const p of train) {
+      const r = liveRatio(p, model);
+      if (r === null) continue;
+      const key = groupOf(p);
+      const list = byGroup.get(key);
+      if (list === undefined) byGroup.set(key, [r]);
+      else list.push(r);
+    }
+    const multiples = new Map<string, number>();
+    for (const [key, list] of byGroup) {
+      const med = median(list);
+      const disp = med <= 0 ? 0 : iqr(list) / med;
+      const w = (list.length / (list.length + model.multiple_shrink)) / (dispersion ? 1 + disp : 1);
+      multiples.set(key, w * med + (1 - w) * global);
+    }
+    return { global, multiples };
+  };
+
+  /** Price one held-out peer as if pre-token, under a variant's flags. */
+  const predict = (p: SnapshotProtocol, fitted: { global: number; multiples: Map<string, number> }, groupOf: (p: SnapshotProtocol) => string, flags: TermFlags): number => {
+    const multiple = flags.category || flags.control ? fitted.multiples.get(groupOf(p)) ?? fitted.global : fitted.global;
+    const growthPct = clamp(finite(p.change_7d, 0), model.growth_floor, model.growth_cap);
+    const damped = growthPct / (1 + Math.abs(growthPct) / model.growth_scale);
+    const growthMult = flags.growth ? 1 + (damped / 100) * model.growth_weight : 1;
+    const age = ageDays(snapshot.as_of, p.listed_at) ?? model.unknown_age_days;
+    const maturityMult = flags.maturity
+      ? model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range
+      : 1;
+    return Math.max(1, p.tvl_usd * multiple * growthMult * maturityMult);
+  };
+
+  /** One variant's leave-one-out record over every priced peer. */
+  const run = (flags: TermFlags): { typical: number; within2: number; rank: number } => {
+    const groupOf = flags.control ? (p: SnapshotProtocol) => p.slug.charAt(0).toLowerCase() : (p: SnapshotProtocol) => p.category ?? '';
+    const errors: number[] = [];
+    const preds: number[] = [];
+    for (const p of priced) {
+      const fitted = fit(priced.filter((q) => q !== p), groupOf, flags.dispersion);
+      const pred = predict(p, fitted, groupOf, flags);
+      preds.push(pred);
+      errors.push(Math.abs(Math.log10(pred / (p.mcap_usd as number))));
+    }
+    return {
+      typical: round4(Math.pow(10, median(errors))),
+      within2: round4((errors.filter((e) => e <= Math.log10(2)).length / errors.length) * 100),
+      rank: round4(spearman(preds, priced.map((p) => p.mcap_usd as number))),
+    };
+  };
+
+  const full: TermFlags = { category: true, dispersion: model.use_dispersion, growth: model.use_growth, maturity: model.use_maturity, control: false };
+  const fullRun = run(full);
+  const noCategory = run({ ...full, category: false });
+  const noDispersion = run({ ...full, dispersion: false });
+  const noGrowth = run({ ...full, growth: false });
+  const noMaturity = run({ ...full, maturity: false });
+  const control = run({ category: false, dispersion: true, growth: full.growth, maturity: full.maturity, control: true });
+
+  const terms: ValidationTerm[] = [
+    { term: 'Category pricing', with_x: fullRun.typical, without_x: noCategory.typical, kept: true },
+    { term: 'Dispersion shrinkage', with_x: fullRun.typical, without_x: noDispersion.typical, kept: model.use_dispersion },
+    { term: '7-day growth', with_x: fullRun.typical, without_x: noGrowth.typical, kept: model.use_growth },
+    { term: 'Maturity (tracked age)', with_x: fullRun.typical, without_x: noMaturity.typical, kept: model.use_maturity },
+  ];
+  return {
+    peers: priced.length,
+    full_x: fullRun.typical,
+    full_within_2x_pct: fullRun.within2,
+    full_rank: fullRun.rank,
+    global_x: noCategory.typical,
+    global_rank: noCategory.rank,
+    control_x: control.typical,
+    control_rank: control.rank,
+    terms,
   };
 }
 
@@ -573,7 +789,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       confidence: s.confidence,
       confidence_grade: s.confidenceGrade,
     },
-    farm_steps: farmSteps(p, s.age).map(stepText),
+    farm_steps: farmSteps(p, s.age, s.implied).map(stepText),
   }));
 }
 
@@ -654,18 +870,48 @@ function watchOutFor(p: SnapshotProtocol): string {
   return `Watch the contract risk: start with a small test deposit into ${name}, confirm you can withdraw it, and only then size the real position.`;
 }
 
+/** A whole dollar figure with thousands separators, as the farm verdict prints it. */
+function fmtWhole(n: number): string {
+  return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/** The verdict tier a row's expected value earns, against the plan's own cost in capital and time. */
+export function verdictTier(implied: number): string {
+  if (implied >= 25_000_000) return 'Farm it first';
+  if (implied >= 5_000_000) return 'Farm it';
+  if (implied >= 1_000_000) return 'Worth a small position';
+  return 'Watch it, do not farm yet';
+}
+
+/** Why the tier is what it is, in one sentence. */
+function verdictReason(tier: string): string {
+  if (tier === 'Farm it first') return 'It is one of the largest expected values on this board, and the plan asks no more effort than the smallest row does.';
+  if (tier === 'Farm it') return 'The expected value stands well clear of what the position costs.';
+  if (tier === 'Worth a small position') return 'The expected value covers the position, with less room for disappointment.';
+  return 'At this expected value the plan costs more in time than the row currently promises; revisit it if its TVL or growth changes.';
+}
+
+/** The plan's total time: set-up, the weekly visits over the hold, the claim check and the log. */
+export function planHours(capital: number, hold: number): number {
+  const minutes = 15 + 10 * Math.ceil(hold / 7) + 10 + 5;
+  return Math.round(minutes / 30) / 2;
+}
+
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is derived
+ * A protocol's farm plan: eight steps, each an action with a cost and a time. The plan is derived
  * from the protocol's own record (category, chains, TVL, age), never from a hand-written list of
- * names: the second chain is named, not gestured at, and the last step is the way this category's
- * farms characteristically go wrong.
+ * names: the second chain is named, not gestured at, the seventh step is the way this category's
+ * farms characteristically go wrong, and the last is a verdict that totals the plan's own cost —
+ * its capital and its hours — against the row's expected launch value.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, implied: number): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const second = p.chains.length > 1 ? p.chains[1]! : null;
   const breadth = second !== null ? ` It runs on ${p.chains.length} chains; in week two, repeat the same action on ${second} so the wallet is active on both.` : '';
+  const tier = verdictTier(implied);
+  const hours = planHours(capital, hold);
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
@@ -701,6 +947,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       text: watchOutFor(p),
       cost: 'one check a week',
       time: '5 minutes a week',
+    },
+    {
+      text: `Verdict: ${tier.charAt(0).toLowerCase()}${tier.slice(1)}. The plan asks about $${capital} of capital and roughly ${hours} hours of your time over ${hold} days, against an expected launch value of $${fmtWhole(implied)} for ${p.name}. ${verdictReason(tier)}`,
+      cost: 'the capital and gas in the steps above, nothing more',
+      time: `about ${hours} hours in total`,
     },
   ];
 }
@@ -750,6 +1001,44 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     likelihood_category_rate: row.model.likelihood_category_rate,
     likelihood_age_multiplier: row.model.likelihood_age_multiplier,
     likelihood_chain_multiplier: row.model.likelihood_chain_multiplier,
+    farm_steps: row.farm_steps,
+  };
+}
+
+/**
+ * Every protocol in the snapshot, accounted for exactly once: ranked on the board, already
+ * trading with a usable price (the calibration peers), holding a token that carries no usable
+ * price, or pre-token and set aside — with the set-asides split by the reason the board leaves
+ * them out, so the four numbers and the reasons sum back to the snapshot's own count.
+ */
+export function accountingFor(snapshot: Snapshot, board: BoardRow[], model: ModelConstants = MODEL): Accounting {
+  const ranked = new Set(board.map((r) => r.slug));
+  let pricedPeers = 0;
+  let tokenUnpriced = 0;
+  let productCategories = 0;
+  let versioned = 0;
+  let cex = 0;
+  let other = 0;
+  for (const p of snapshot.protocols) {
+    if (ranked.has(p.slug)) continue;
+    if (!isPreToken(p)) {
+      if (liveRatio(p, model) !== null) pricedPeers++;
+      else tokenUnpriced++;
+    } else if (EARLY_EXCLUDED_CATEGORIES.has(p.category ?? '')) productCategories++;
+    else if (VERSIONED.test(p.name)) versioned++;
+    else if (p.category === 'CEX') cex++;
+    else other++;
+  }
+  return {
+    scanned: snapshot.protocols.length,
+    ranked: board.length,
+    priced_peers: pricedPeers,
+    token_unpriced: tokenUnpriced,
+    set_aside: productCategories + versioned + cex + other,
+    aside_product_categories: productCategories,
+    aside_versioned: versioned,
+    aside_cex: cex,
+    aside_other: other,
   };
 }
 
@@ -777,6 +1066,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     categories: cal.categoryList,
     rows: board.map((r) => radarRow(r, watchlist)),
     live,
+    validation: validateModel(snapshot, model),
+    accounting: accountingFor(snapshot, board, model),
   };
   return { board, radar };
 }

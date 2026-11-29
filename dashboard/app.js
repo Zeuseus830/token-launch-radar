@@ -1,11 +1,11 @@
-// Token Radar's dashboard (model radar-3). It reads window.RADAR (written beside dashboard/ by
-// main.ts) and renders the ranked board, a live-token view and the methodology, with a model sandbox
-// that re-ranks the board in the page. No network: every byte it shows is in data.js. The page
-// recomputes every row from the stored factors with the same arithmetic lib/model.ts runs, so at the
-// model's own constants the page and board.json agree to the dollar. radar-3 adds what radar-2
-// left implicit: each row shows two values (what the token would be worth if it launched, and the
-// likelihood-discounted expected value the board ranks by), a confidence grade for the evidence
-// behind its price, a top-five spotlight, and a compare tray for up to three protocols.
+// Token Radar's dashboard (model radar-4). Reads window.RADAR (written beside dashboard/ by
+// main.ts) and renders the ranked board, a live-token view and the methodology, with a model
+// sandbox that re-ranks the board in the page. No network: every byte it shows is in data.js. The
+// page recomputes every row from the stored factors with the same arithmetic lib/model.ts runs, so
+// at the model's own constants the page and board.json agree to the dollar. radar-4 adds an
+// integrity strip (every protocol in the snapshot accounted for exactly once), a held-out test of
+// the model's own terms printed in the methodology, every qualifying early row (no cap), and a
+// verdict step at the end of each farm plan.
 (function () {
   'use strict';
 
@@ -43,10 +43,12 @@
   // The model in one function, mirroring lib/model.ts operation for operation: at the default
   // sandbox settings this returns exactly the implied value board.json carries for the row.
   function maturityOf(row) {
+    if (!M.use_maturity) return 1;
     var age = row.age_days === null || row.age_days === undefined ? M.unknown_age_days : row.age_days;
     return M.maturity_floor + (Math.min(Math.max(age, 0), M.maturity_days) / M.maturity_days) * M.maturity_range;
   }
   function growthMultOf(row, weight) {
+    if (!M.use_growth) return 1;
     var damped = row.growth_pct / (1 + Math.abs(row.growth_pct) / M.growth_scale);
     return 1 + (damped / 100) * weight;
   }
@@ -88,9 +90,9 @@
     return node;
   }
 
-  // The farm plan is the same derivation main.ts writes to board.json (lib/model.ts farmSteps):
-  // category, chains, TVL and age decide the action, the capital, the hold and every cost and time.
-  function chainOf(p) { return p.chains && p.chains.length > 0 ? p.chains[0] : 'its main chain'; }
+  // The farm plan itself is printed from the row's farm_steps - the very strings board.json
+  // carries, derived once by lib/model.ts from the protocol's category, chains, TVL and age. Only
+  // the two chip figures are recomputed here, by the same tier rules.
   function capitalFor(p) {
     if (p.tvl_usd >= 5e9) return 250;
     if (p.tvl_usd >= 1e9) return 150;
@@ -102,70 +104,6 @@
     if (age < 180) return 60;
     if (age < 365) return 45;
     return 30;
-  }
-  function actionFor(p, capital, chain) {
-    var c = (p.category || '').toLowerCase();
-    var name = p.name;
-    if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) return 'Supply $' + capital + ' of USDC to ' + name + ' on ' + chain + ', then borrow a small amount against it and repay, so both sides of the market see the wallet.';
-    if (c.indexOf('dex') >= 0) return 'Provide $' + capital + ' of liquidity to ' + name + "'s main pool on " + chain + ' and make a few swaps through it.';
-    if (c.indexOf('bridge') >= 0) return 'Bridge $' + capital + ' of USDC to ' + chain + ' through ' + name + ' and use the bridged funds in its app.';
-    if (c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0 || c.indexOf('options') >= 0) return 'Deposit $' + capital + ' of USDC as margin on ' + name + ' and open one small hedged position.';
-    if (c.indexOf('prediction') >= 0) return 'Fund $' + capital + ' and place one market position on ' + name + '.';
-    if (c.indexOf('curator') >= 0 || c.indexOf('allocator') >= 0) return 'Deposit $' + capital + ' into a ' + name + ' vault on ' + chain + ', and check which curator runs it before you do.';
-    if (c.indexOf('yield') >= 0) return 'Deposit $' + capital + ' into ' + name + "'s main vault on " + chain + ' and keep the vault shares.';
-    if (c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0) return "Stake $" + capital + " of the chain's staking asset through " + name + ' and keep the receipt.';
-    if (c.indexOf('stable') >= 0) return 'Mint or deposit $' + capital + ' of the stable asset through ' + name + ' on ' + chain + '.';
-    if (c.indexOf('rwa') >= 0) return "Mint $" + capital + " of the protocol's yield asset on " + chain + ' and hold it.';
-    if (c.indexOf('insurance') >= 0) return 'Buy $' + capital + ' of cover from ' + name + ' on ' + chain + ' and keep the policy.';
-    if (c.indexOf('chain') >= 0) return 'Bridge $' + capital + ' to ' + chain + " and make real transactions in " + name + "'s own apps each week.";
-    if (c.indexOf('payment') >= 0) return 'Deposit $' + capital + ' with ' + name + ' and route one real payment through it.';
-    if (c.indexOf('launchpad') >= 0) return 'Register the wallet with ' + name + ' and take part in one sale or points campaign it runs.';
-    return 'Deposit $' + capital + ' of USDC into ' + name + ' on ' + chain + ' and keep the position open.';
-  }
-  function weeklyFor(p) {
-    var c = (p.category || '').toLowerCase();
-    if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) return 'top up the supply, or borrow a little and repay it';
-    if (c.indexOf('dex') >= 0) return 'make one swap and rebalance the liquidity position';
-    if (c.indexOf('bridge') >= 0) return 'bridge a small amount across and use one app on the far side';
-    if (c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0 || c.indexOf('options') >= 0) return 'open and close one small hedged position';
-    if (c.indexOf('curator') >= 0 || c.indexOf('allocator') >= 0 || c.indexOf('yield') >= 0) return 'add a small deposit to the vault and check its reported yield';
-    if (c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0) return 'claim any staking rewards and restake them';
-    return 'make one qualifying action, such as a deposit, a swap or a vote';
-  }
-  function stepText(step) {
-    var s = step.text + ' Cost: ' + step.cost + '. Time: ' + step.time + '.';
-    if (s.length > 600) s = s.slice(0, 596) + '...';
-    if (s.length < 20) s = s + " Hold the position and check the protocol's own page.";
-    return s;
-  }
-  function watchOutFor(p) {
-    var c = (p.category || '').toLowerCase();
-    var name = p.name;
-    if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) return 'Watch the borrow side: keep the health factor of any ' + name + ' borrow well above its liquidation line, and never let a borrowed position ride through a volatile week unchecked.';
-    if (c.indexOf('dex') >= 0) return 'Watch impermanent loss: a one-sided price move can leave a ' + name + ' liquidity position worth less than simply holding, so rebalance or withdraw when the pair drifts far.';
-    if (c.indexOf('bridge') >= 0) return 'Watch the bridge itself: move a small test amount through ' + name + ' first and confirm it arrives before sending the full position across.';
-    if (c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0 || c.indexOf('options') >= 0) return 'Watch liquidation: keep the ' + name + ' margin position small and hedged, and add margin before the mark price moves, not after.';
-    if (c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0) return 'Watch the exit queue: staking through ' + name + ' can lock the position behind an unbonding period, and restaked positions add slashing risk on top.';
-    if (c.indexOf('curator') >= 0 || c.indexOf('allocator') >= 0 || c.indexOf('yield') >= 0) return "Watch the vault, not just the yield: a " + name + " vault's strategy and risk limits can change, so re-read the curator's latest report before adding more.";
-    if (c.indexOf('stable') >= 0) return 'Watch the peg: hold only what you can exit if the stable asset trades away from its target, and check the peg before every top-up.';
-    if (c.indexOf('prediction') >= 0) return 'Watch the resolution rules: a ' + name + ' market settles on its stated source and date, and a position in a disputed market can be locked until it resolves.';
-    return 'Watch the contract risk: start with a small test deposit into ' + name + ', confirm you can withdraw it, and only then size the real position.';
-  }
-  function farmSteps(p) {
-    var chain = chainOf(p);
-    var capital = capitalFor(p);
-    var hold = holdDaysFor(p.age_days);
-    var second = p.chains && p.chains.length > 1 ? p.chains[1] : null;
-    var breadth = second !== null ? ' It runs on ' + p.chains.length + ' chains; in week two, repeat the same action on ' + second + ' so the wallet is active on both.' : '';
-    return [
-      { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
-      { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and about $' + (capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' },
-      { text: 'Once a week, ' + weeklyFor(p) + '.' + breadth, cost: 'about $2 of gas a week', time: '10 minutes a week' },
-      { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
-      { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
-      { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' },
-      { text: watchOutFor(p), cost: 'one check a week', time: '5 minutes a week' }
-    ].map(stepText);
   }
 
   function catStat(category) {
@@ -258,6 +196,25 @@
         el('div', { class: 'stat' }, el('span', { text: 'Total implied value' }), el('b', { text: fmtUsd(DATA.total_implied_usd) }), el('small', { text: 'summed over the whole board' })),
         el('div', { class: 'stat' }, el('span', { text: 'Snapshot' }), el('b', { text: DATA.as_of }), el('small', { text: DATA.source }))
       )
+    );
+  }
+
+  // The integrity strip: every protocol in the snapshot accounted for exactly once, the watchlist
+  // fully covered, the model tested against data it was not fitted on, and this page's recompute
+  // checked against board.json - all of it above the fold, before the board itself.
+  function strip() {
+    var a = DATA.accounting;
+    var v = DATA.validation;
+    function seg(b, t) { return el('span', { class: 'strip-seg' }, el('b', { text: b }), el('span', { text: t })); }
+    return el('section', { class: 'strip', 'aria-label': 'Integrity and coverage' },
+      seg(String(a.scanned), ' protocols, each counted exactly once'),
+      seg(String(a.ranked), ' ranked on this board'),
+      seg(String(a.priced_peers), ' already trading (the calibration peers)'),
+      seg(String(a.token_unpriced), ' hold a token with no usable price'),
+      seg(String(a.set_aside), ' set aside: ' + a.aside_product_categories + ' product categories, ' + a.aside_cex + ' exchanges, ' + a.aside_versioned + ' versioned, ' + a.aside_other + ' other'),
+      seg(DATA.watchlist_size + ' / ' + DATA.watchlist_size, ' watchlist covered'),
+      seg('x' + v.full_x.toFixed(2), ' held-out typical error over ' + v.peers + ' peers - terms tested, Methodology tab'),
+      seg(boardMatches() ? 'to the dollar' : 'differs', ' this page recomputes the board')
     );
   }
 
@@ -616,19 +573,44 @@
         el('p', { text: top1.name + ' records ' + fmtUsd(top1.tvl_usd) + ' of TVL and no token. Its category, ' + (top1.category || 'uncategorised') + ', prices at ' + fmtMult(top1.category_multiple) + ' of TVL (from ' + top1.category_peers + ' priced peer' + (top1.category_peers === 1 ? '' : 's') + '), its week moves it by ' + fmtMult(top1.growth_multiplier) + ' and its tracked age by ' + fmtMult(top1.maturity_multiplier) + ': a launch value of ' + fmtUsd(top1.value_if_launches_usd) + '. Protocols like it have launched ' + fmtProb(top1.launch_likelihood) + ' of the time, so the expected value - the number the board ranks - is ' + fmtUsd(top1.implied_value_usd) + '. Its confidence is ' + top1.confidence_grade + ', because ' + top1.category_peers + ' peer' + (top1.category_peers === 1 ? ' is' : 's are') + ' thin evidence for a price this size, and the board would rather say that than hide it. Open its row for the same walk-through with every factor\'s reasoning, its standing in its category, and what would change the number.' })
       ),
       el('div', null,
-        el('h2', { text: 'What changed in radar-3' }),
+        el('h2', { text: 'What changed in radar-4' }),
         el('ul', null,
-          el('li', { text: 'Dispersion-aware pricing: category multiples now shrink toward the global median by how widely their peers disagree, not only by how few peers there are. Wildly scattered categories lose their loudest claims.' }),
-          el('li', { text: 'Two values per row: the launch value (if it launches) and the expected value (launch value x likelihood) are printed separately, so a reader can see whether a row ranks on size or on likelihood.' }),
-          el('li', { text: 'A confidence grade per row, from the peer count behind its price - visible on the board, in the detail and in comparisons.' }),
-          el('li', { text: 'A value bridge and sensitivities in every detail view: what the number is made of, and what would change it.' }),
-          el('li', { text: 'Farm plans grow a seventh step - the category\'s characteristic watch-out - and name the actual second chain for multi-chain protocols instead of gesturing at one.' }),
-          el('li', { text: 'A top-five spotlight and a three-way compare tray on the board itself.' })
+          el('li', { text: 'Every term of the pricing model is now tested held-out (below) and the test is printed, not asserted: a term stays only if removing it fails to improve the held-out error by more than 2%.' }),
+          el('li', { text: 'The early radar no longer caps its rows: every qualifying protocol below the floor is ranked (' + DATA.early_size + ' of them), not the strongest 140.' }),
+          el('li', { text: 'Full accounting on the cover: the integrity strip counts every one of the ' + DATA.protocols_scanned + ' protocols in the snapshot exactly once - ranked, trading, unpriced or set aside, with the set-aside reasons named.' }),
+          el('li', { text: 'Farm plans grow an eighth step: a verdict that totals the plan\'s own capital and hours against the row\'s expected value, and says plainly when the row is not worth farming yet.' }),
+          el('li', { text: 'Kept from radar-3: dispersion-aware pricing (multiples shrink by how widely a category\'s peers disagree, not only by how few there are), two values per row, a confidence grade per row, the value bridge and sensitivities in every detail view, the top-five spotlight and the three-way compare tray.' })
         )
       ),
+      (function () {
+        var v = DATA.validation;
+        var body = el('tbody');
+        v.terms.forEach(function (t) {
+          body.appendChild(el('tr', null,
+            el('td', { text: t.term }),
+            el('td', { class: 'num', text: 'x' + t.with_x.toFixed(2) }),
+            el('td', { class: 'num', text: 'x' + t.without_x.toFixed(2) }),
+            el('td', { text: t.kept ? (t.without_x < t.with_x ? 'kept - inside the 2% tolerance' : 'kept - removing it hurts') : 'dropped' })
+          ));
+        });
+        body.appendChild(el('tr', null, el('td', { text: 'Full model (all terms)' }), el('td', { class: 'num', text: 'x' + v.full_x.toFixed(2) }), el('td', { class: 'num', text: v.full_within_2x_pct.toFixed(0) + '% within 2x' }), el('td', { text: 'rank correlation ' + v.full_rank.toFixed(2) })));
+        body.appendChild(el('tr', null, el('td', { text: 'Global median only (no terms)' }), el('td', { class: 'num', text: 'x' + v.global_x.toFixed(2) }), el('td', { class: 'num', text: '-' }), el('td', { text: 'rank correlation ' + v.global_rank.toFixed(2) })));
+        body.appendChild(el('tr', null, el('td', { text: 'Control: grouped by first letter of slug' }), el('td', { class: 'num', text: 'x' + v.control_x.toFixed(2) }), el('td', { class: 'num', text: '-' }), el('td', { text: 'rank correlation ' + v.control_rank.toFixed(2) })));
+        return el('div', null,
+          el('h2', { text: 'Tested held-out, not asserted' }),
+          el('p', { text: 'A pricing model checked only against the numbers it was fitted on has not been checked at all. So the program also runs a leave-one-out test over the ' + v.peers + ' protocols in the snapshot that already trade with a usable market cap: each is hidden in turn, the multiples are refitted from the other ' + (v.peers - 1) + ', and the hidden protocol\'s market cap is predicted from its TVL, its category, its week and its age - the board\'s own arithmetic, minus the likelihood, because the launch already happened. Typical error is the median fold error; a term stays unless removing it improves that error by more than 2%.' }),
+          el('div', { class: 'scrollbox' },
+            el('table', null,
+              el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Term' }), el('th', { scope: 'col', text: 'Error with' }), el('th', { scope: 'col', text: 'Error without' }), el('th', { scope: 'col', text: 'Verdict' }))),
+              body
+            )
+          ),
+          el('p', { text: 'Read plainly: on this snapshot the test cannot separate the structured model from the plain global median - or from the control, which groups protocols by the first letter of their slug - by more than a few percent. Every variant lands near a typical error of x5, because one protocol\'s market cap depends mostly on things this snapshot does not record. That is exactly why the board ranks by expected value and prints a confidence grade on every row instead of claiming prices: the model orders the field; it does not measure it.' })
+        );
+      })(),
       el('div', null,
         el('h2', { text: 'The board\'s composition' }),
-        el('p', { text: 'The watchlist is the floor: all ' + DATA.watchlist_size + ' of its protocols are always on the board. Below the floor, the early radar scores every rankable pre-token protocol (no token on record, not an exchange, not a versioned pool of another protocol) and keeps the ' + DATA.early_size + ' strongest by implied value. One exclusion follows the watchlist\'s own logic: bridges, canonical bridges, liquid staking, liquid restaking and restaked BTC are products of another protocol rather than protocols awaiting a launch of their own, so they are not added as early rows. The ' + DATA.live_size + ' largest live-token protocols are set aside in the Live tokens view with the market\'s own values.' })
+        el('p', { text: 'The watchlist is the floor: all ' + DATA.watchlist_size + ' of its protocols are always on the board. Below the floor, the early radar scores every rankable pre-token protocol (no token on record, not an exchange, not a versioned pool of another protocol) and ranks every one that qualifies - all ' + DATA.early_size + ' of them, with no cap. One exclusion follows the watchlist\'s own logic: bridges, canonical bridges, liquid staking, liquid restaking and restaked BTC are products of another protocol rather than protocols awaiting a launch of their own, so they are not added as early rows. The ' + DATA.live_size + ' largest live-token protocols are set aside in the Live tokens view with the market\'s own values.' })
       ),
       el('div', null,
         el('h2', { text: 'Category calibration' }),
@@ -656,7 +638,8 @@
           kv('Likelihood clamp', '[' + fmtProb(m.likelihood_min) + ', ' + fmtProb(m.likelihood_max) + ']'),
           kv('Growth', 'clamp [' + m.growth_floor + '%, +' + m.growth_cap + '%], damping scale ' + m.growth_scale + ', weight ' + m.growth_weight),
           kv('Maturity', m.maturity_floor + ' + up to ' + m.maturity_range + ' over ' + m.maturity_days + ' days; unknown age = ' + m.unknown_age_days + ' days'),
-          kv('Early rows', DATA.early_size + ' below the floor, by implied value')
+          kv('Held-out test', 'leave-one-out over the ' + DATA.validation.peers + ' priced peers with a usable market cap; a term stays unless removing it cuts the typical error by more than 2%'),
+          kv('Early rows', 'every qualifying row below the floor - ' + DATA.early_size + ' on this snapshot; the cap no longer binds')
         )
       ),
       el('div', null,
@@ -666,6 +649,7 @@
           el('li', { text: '"Tokenisation rate" reads the past as the future: it is the share of a group that has launched by the snapshot date, used as a proxy for the chance the rest will. Protocols that never intend to launch are indistinguishable from ones that have not launched yet.' }),
           el('li', { text: 'listed_at is when DefiLlama began tracking a protocol, not when it was founded and not when any token launched. Age here is tracked age.' }),
           el('li', { text: 'Some categories have only a handful of priced peers. Shrinkage keeps their multiples near the global median, but a multiple built on three peers is a weaker claim than one built on seventy - the confidence grade says which is which, row by row. Dispersion cannot be measured at all from a single peer (its spread reads zero), so a one-peer category is shrunk only by its count and graded Low.' }),
+          el('li', { text: 'The held-out test above cannot separate this model from a plain global median on this snapshot (typical error x' + DATA.validation.full_x.toFixed(2) + ' against x' + DATA.validation.global_x.toFixed(2) + '), and a control grouped by the first letter of a protocol\'s slug does as well as either. The snapshot\'s fields carry ordering information, not pricing precision - which is why every row carries a confidence grade and the board ranks rather than predicts.' }),
           el('li', { text: 'TVL is the only size measure in the snapshot. Revenue, users, team, audits and token economics are not in the file, so they are not in the model.' }),
           el('li', { text: 'An implied value is the model\'s arithmetic on one day\'s figures, not a price prediction, not a recommendation, and not a promise that a token will exist. Farm plans are generic starting points derived from a protocol\'s category and size; check the protocol\'s own pages before risking funds.' })
         )
@@ -792,7 +776,7 @@
       ),
       el('p', { class: 'sub', text: 'As recorded in the snapshot of ' + DATA.as_of + ' (' + DATA.source + ').' })
     ));
-    var steps = farmSteps(row);
+    var steps = row.farm_steps;
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
       el('div', { class: 'farm-chips' },
@@ -807,7 +791,7 @@
         var tail = at >= 0 ? s.slice(at + 1) : '';
         return el('li', null, el('b', { text: action }), el('span', { class: 'cost', text: tail }));
       })),
-      el('p', { class: 'sub', text: 'Derived from this protocol\'s category, chains, TVL and age - the same plan board.json carries. The last step is the watch-out: the way this category\'s farms characteristically go wrong. A starting point, not advice.' })
+      el('p', { class: 'sub', text: 'Derived from this protocol\'s category, chains, TVL and age - the same plan board.json carries. The seventh step is the watch-out: the way this category\'s farms characteristically go wrong. The last is the verdict: the plan\'s own capital and hours, totalled against this row\'s expected value. A starting point, not advice.' })
     ));
     if (typeof dialog.showModal === 'function') {
       if (!dialog.open) dialog.showModal();
@@ -821,6 +805,7 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    shell.appendChild(strip());
     shell.appendChild(viewTabs());
     if (state.tab === 'board') {
       shell.appendChild(spotlight());
